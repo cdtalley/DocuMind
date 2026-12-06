@@ -4,7 +4,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "DocuMind Interview Demo Sequence"
+Write-Host "DocuMind Demo Sequence"
 Write-Host "1) Boot stack"
 Write-Host "2) Verify health"
 Write-Host "3) Show library"
