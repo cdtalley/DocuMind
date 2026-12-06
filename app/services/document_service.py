@@ -4,7 +4,7 @@ import io
 import re
 from pathlib import Path
 
-from PyPDF2 import PdfReader
+from pypdf import PdfReader
 from docx import Document as DocxDocument
 from langchain_core.documents import Document
 

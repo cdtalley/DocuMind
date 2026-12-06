@@ -17,3 +17,27 @@ data/wiki_txt/
 data/wiki_txt_build/
 data/.bulk_public_checkpoint.json
 data/.bulk_*checkpoint*.json
+
+# Secrets and local env
+.env.*
+!.env.example
+*.pem
+*.key
+# Python
+*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+# Node
+node_modules/
+.next/
+npm-debug.log*
+# Local data dumps
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3
+# OS
+.DS_Store
