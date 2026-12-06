@@ -9,13 +9,13 @@ This document covers **architecture**, **configuration**, **API behavior**, and 
 ## Table of contents
 
 1. [System overview](#1-system-overview)  
-2. [Design principles](#2-design-principles)  
+2. [Design principles](#2-design-principles) · [Design decisions & tradeoffs](#21-design-decisions--tradeoffs)  
 3. [Repository layout](#3-repository-layout)  
 4. [Runtime architecture](#4-runtime-architecture)  
 5. [Data lifecycle: ingest → index](#5-data-lifecycle-ingest--index)  
 6. [Retrieval and generation pipeline](#6-retrieval-and-generation-pipeline)  
 7. [Query modes](#7-query-modes)  
-8. [Retrieval strategies and ablation](#8-retrieval-strategies-and-ablation)  
+8. [Retrieval strategies and ablation](#8-retrieval-strategies-and-ablation) · [Measured results](#84-measured-results-benchmarks--evaluation)  
 9. [HTTP API](#9-http-api)  
 10. [Configuration](#10-configuration)  
 11. [Security middleware](#11-security-middleware)  
@@ -52,6 +52,18 @@ This document covers **architecture**, **configuration**, **API behavior**, and 
 3. **Dependency-aware serving** — **Liveness** vs **readiness** split so orchestrators can distinguish “process up” from “dependencies usable”.  
 4. **Configurable retrieval policy** — Top‑k, distance cutoff, keyword rerank weight, fallback when strict filtering returns nothing, and diversity caps are all **environment-tunable**.  
 5. **Single-tenant baseline** — One shared library index per deployment; ACLs per document are **not** implemented in-tree (see [§16](#16-known-limitations-and-extension-points)).
+
+### 2.1 Design decisions & tradeoffs
+
+| Decision | Why | Cost / tradeoff |
+|---|---|---|
+| **Local-first inference (Ollama) for chat and embeddings** | Documents never leave the host, so regulated or NDA material can be indexed. Zero per-token cost. | Answer quality and latency are bounded by the local model and hardware; no logprobs, which shapes the FLARE design (§8.1). |
+| **Chroma persistent client, two collections (`public`, `papers`)** | Embedded, no extra service to run; separate collections keep encyclopedia prose and research papers from crowding each other and allow per-library thresholds. | Single-node and SQLite-backed. Scale-out and backup need the cloud path in the [scale playbook](docs/SCALE_OPERATIONS_PLAYBOOK.md). |
+| **Dense search + keyword rerank instead of a cross-encoder** | Keeps the clone-and-run path to one model host; rerank weight is an env setting, so it can be tuned per library. | A cross-encoder usually ranks better on hard queries. It is listed as the first extension (§19). |
+| **Over-fetch, threshold, then diversity cap** (§6.1–6.2) | Wider candidate pools improve recall on long prose; one-strong-chunk-per-document stops a single source from monopolizing context. | More candidates per query; thresholds need tuning per corpus, and the fallback path can return weaker context (disclosed in the answer). |
+| **Citations are structured objects, not text** (`SourceCitation`) | Every answer can be checked against document id, section, page hint and chunk distance. | Prompting has to forbid content outside the context, and answers are only as good as the retrieved chunks. |
+| **Retrieval strategies are opt-in per request** (§8) | Baseline costs zero extra LLM calls; HyDE, multi-query and FLARE are measured against it rather than assumed better. | Strategy LLM calls add latency on real hardware; multi-query searches 4× the chunks (§8.4). |
+| **CI uses a deterministic stub and ranking-aware fake embeddings** | Regression tests run in about a second with no Ollama or Chroma, so retrieval logic changes are caught on every push. | CI proves pipeline behavior, not retrieval quality on real embeddings. That is the live benches in §8.2 and §14. |
 
 ---
 
@@ -150,6 +162,25 @@ Each Chroma collection is created with `metadata={"hnsw:space": "cosine"}`. Quer
 
 All logic below is implemented in `app/services/rag_service.py` unless noted.
 
+```mermaid
+flowchart LR
+  Q["POST /api/v1/query<br/>question, library, query_mode,<br/>retrieval_strategy, top_k"] --> S{retrieval_strategy}
+  S -->|baseline| E1[Embed query]
+  S -->|hyde| H[LLM drafts hypothetical passage] --> E1
+  S -->|multi_query| MQ[LLM emits up to 3 sub-queries] --> E3[Search each] --> RRF[RRF fuse]
+  E1 --> V[("Chroma: public or papers<br/>over-fetch 4-5x top_k")]
+  V --> RR["Keyword rerank<br/>distance - W x overlap"]
+  RRF --> RR
+  RR --> T{"Under distance<br/>threshold?"}
+  T -->|none pass| FB[Fallback top-N + disclosure]
+  T -->|yes| DV[Diversity: one strong chunk per doc]
+  FB --> DV
+  DV --> FL{"flare: draft hedges<br/>or ???"}
+  FL -->|yes| V
+  FL -->|no / other strategies| G["Ollama chat with mode prompt<br/>(datasets mode: deterministic scan)"]
+  G --> A["Answer + SourceCitation[]<br/>+ confidence"]
+```
+
 ### 6.1 Retrieval budget
 
 For a user `top_k` and `query_mode`, the service expands the **vector search** `n_results` before reranking. **Papers** library: up to **64** candidates for `general` / `compare` (roughly `4× top_k`, capped). **Public** (encyclopedia) library: wider pool (**cap 96**, multiplier **5×** `top_k` for `general`/`compare`) to improve recall on long prose. Other modes use a slightly smaller cap for public.
@@ -227,6 +258,33 @@ Benchmark cases: `evaluation/retrieval_ablation.json` (8 probes) or `--bench eva
 | Token-level FLARE | Needs logprobs from the generator host |
 | Self-RAG / CRAG | Heavy orchestration for a local demo |
 | Cross-encoder rerank | Strong in prod; kept Ollama-only for clone-friendly deploys |
+
+### 8.4 Measured results (benchmarks / evaluation)
+
+Reproduced on Dec 5, 2026 from a clean clone (Python 3.12, CPU, no Ollama):
+
+| Check | Result | Command |
+|---|---|---|
+| Full test suite | **53 passed** in about 1 s | `pytest -q` |
+| RAG query regression suite (real `RAGService`, ranking fake vectors, deterministic chat stub) | **21 passed** (20 parameterized query cases plus suite checks) | `pytest -q tests/test_rag_query_suite.py` |
+| Offline retrieval-strategy ablation, 8 probes from `evaluation/retrieval_ablation.json` | Matches the committed [`evaluation/reports/ablation_results.json`](evaluation/reports/ablation_results.json) exactly on every quality field | `python scripts/run_retrieval_ablation_offline.py --json-out evaluation/reports/ablation_results.json` |
+
+Offline ablation, per strategy (same 8 probes, 6-document deterministic corpus):
+
+| Strategy | Grounded | Avg sources cited | Avg chunks searched | Follow-up retrieval rate | Source overlap with baseline (Jaccard) |
+|---|---|---|---|---|---|
+| `baseline` | 100% | 2.75 | 6 | 0% | 1.00 |
+| `flare` | 100% | 3.63 | 12 | 100% | 0.57 |
+| `hyde` | 100% | 5.25 | 6 | 0% | 0.47 |
+| `multi_query` | 100% | 4.75 | 24 | 0% | 0.50 |
+
+**How to read this.** The offline run uses the real retrieval, rerank, threshold and diversity code with fake embeddings and a stubbed LLM, so it measures pipeline behavior: how many sources each strategy pulls in, how much search work it does, and how different its evidence set is from baseline (roughly half the cited chunks change). It does not measure answer quality, and its sub-millisecond latencies say nothing about production latency. Real-model numbers come from the live benches, which need the API, Ollama and an indexed corpus:
+
+- `python scripts/run_retrieval_ablation.py --base-url http://127.0.0.1:8001` (grounded rate, p50/p95 latency, unique docs, Jaccard vs baseline per strategy).
+- `python scripts/run_wiki_public_bench.py --base-url http://127.0.0.1:8001` (20 grounded probes on the public Wikipedia library, `evaluation/wiki_public_bench.json`).
+- `python scripts/bench_api.py --base-url http://127.0.0.1:8001` for API latency against real Chroma + Ollama.
+
+No live-model scores are published here because they depend on the model, hardware and corpus size you index. There is no hosted demo; the stack is meant to run on your own machine (§13).
 
 ---
 
